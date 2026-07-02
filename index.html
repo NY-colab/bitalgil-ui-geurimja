@@ -767,4 +767,167 @@ const App = (() => {
   async function hostPlay(){
     const startHostTime = now()+CFG.lead;
     pubN(tBroadcast(),{type:'play', startHostTime});
-    hPos0=0; 
+    hPos0=0; hClock0=startHostTime; hPlaying=true; hPaused=false;
+    startHb();
+    $('btnPause').disabled=false; setPauseBtn();
+    await loadSubs(); startHostNow();
+    if(selfPlay && myRole){ schedulePlay(startHostTime); } // 진행자 본인 재생
+    log('▶ 동시 재생 — '+(CFG.lead/1000)+'초 후 시작');
+  }
+  function hostPosition(){ return hPlaying ? (hPaused ? hPos0 : hPos0 + (now()-hClock0)/1000) : 0; }
+  function setPauseBtn(){ const b=$('btnPause'); if(!b)return; b.textContent = hPaused ? '▶ 재개' : '⏸ 일시정지'; b.disabled = !hPlaying; }
+  function fmt(s){ s=Math.max(0,Math.floor(s)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
+  function hostPauseToggle(){
+    if(!hPlaying) return;
+    if(!hPaused){
+      hPos0 = Math.max(0, hostPosition()); hPaused=true;
+      pubN(tBroadcast(),{type:'pause'}); pubState();
+      if(selfPlay) pauseAudio();
+      setPauseBtn(); log('⏸ 일시정지 @ '+fmt(hPos0));
+    } else {
+      const at = now()+CFG.resumeLead; hClock0 = at; hPaused=false;
+      pubN(tBroadcast(),{type:'resume', pos:hPos0, startHostTime:at}); pubState();
+      if(selfPlay) resumeAudio(hPos0, at);
+      setPauseBtn(); log('▶ 재개 @ '+fmt(hPos0));
+    }
+  }
+  function startHostNow(){
+    const hn=$('hostNow'); if(hn) hn.style.display='block';
+    if(hCapRaf)cancelAnimationFrame(hCapRaf);
+    const r2 = (selfPlay && myRole==='yokai') ? 'yokai' : 'traveler';
+    const cues = (subs && subs[r2]) || [];
+    const cap=$('hostCaption'), el=$('hostElapsed');
+    const loop=()=>{
+      const t = hostPosition();
+      if(el) el.textContent = fmt(t);
+      let cur=''; for(let k=0;k<cues.length;k++){ if(t>=cues[k].s && t<cues[k].e){ cur=cues[k].t; break; } }
+      if(cap && cap.dataset.t!==cur){ cap.dataset.t=cur; cap.textContent=cur; cap.classList.toggle('show',!!cur); cap.classList.toggle('amb',/^[(（\-─]/.test(cur)); }
+      hCapRaf=requestAnimationFrame(loop);
+    };
+    loop();
+  }
+  function stopHostNow(){ if(hCapRaf)cancelAnimationFrame(hCapRaf); const hn=$('hostNow'); if(hn) hn.style.display='none'; }
+  function hostStop(){ hPlaying=false; hPaused=false; pubN(tBroadcast(),{type:'stop'}); pubState(); stopAudio(); stopHostNow(); $('btnPause').disabled=true; setPauseBtn(); log('■ 정지'); }
+  function hostBeep(){ const t=now()+CFG.beepLead; pubN(tBroadcast(),{type:'beep', startHostTime:t},[0,300]); scheduleBeep(t); }
+  function hostNextRound(){
+    assigned=false; myRole=null; $('hostSelfCard').style.display='none';
+    hPlaying=false; hPaused=false; stopHb(); pubState();
+    pubN(tBroadcast(),{type:'reset'}); stopAudio();
+    stopHostNow();
+    $('btnPlay').disabled=true; $('btnStop').disabled=true; $('btnPause').disabled=true; setPauseBtn();
+    log('↻ 다음 라운드 — 역할을 다시 배정하세요');
+    toast('hostBanner','초기화됨. 인원을 확인하고 다시 ‘역할 배정’을 누르세요.', false);
+  }
+  function showHostSelfRole(rl){
+    const info=ROLE_INFO[rl]; $('hostSelfCard').style.display='block';
+    $('hostReveal').innerHTML = `<div class="reveal-stage"><div class="flip" onclick="this.classList.toggle('flipped')">
+      <div class="face back"><div class="seal">封</div><div class="tap"><b>화면을 가린 뒤</b><br>탭하여 확인</div></div>
+      <div class="face front ${info.cls}"><div class="icon">${info.icon}</div><div class="role">${info.ko}</div><div class="desc">${info.desc}</div></div>
+    </div></div>`;
+  }
+
+  /* ====== 참가자 ====== */
+  function showJoin(){ go('join'); const pre=new URLSearchParams(location.search).get('room'); if(pre) $('joinCode').value=pre.toUpperCase(); }
+  function joinRoom(){
+    const code=($('joinCode').value||'').trim().toUpperCase();
+    if(code.length<4){ jstat('방 코드 4자리를 입력하세요'); return; }
+    role='player'; room=code; myRole=null;
+    ensureCtx(); keepAwake();
+    jstat('연결 중…');
+    connect(()=>{
+      client.subscribe(tBroadcast(), ()=>{
+        pub(tHostbox(),{type:'join', id:myId, nick:($('joinNick').value||'').trim()});
+        $('pRoomEcho').textContent=room; showPlayerPane('p-lobby'); go('player');
+        startPing();
+        // 재접속/하트비트
+        setInterval(()=>pub(tHostbox(),{type:'join', id:myId, nick:($('joinNick').value||'').trim()}), 6000);
+      });
+    });
+  }
+  function jstat(t){ const e=$('joinStatus'); e.style.display='flex'; e.textContent=t; }
+
+  function showPlayerPane(which){ ['p-lobby','p-role','p-play'].forEach(x=>$(x).style.display = x===which?'block':'none');
+    const cr=$('calRow'); if(cr) cr.style.display = which==='p-play' ? 'none' : 'block'; }
+  function onRole(rl){
+    if(myRole===rl) return; // 중복 전송된 role 메시지 무시
+    myRole=rl; flipped=false;
+    const info=ROLE_INFO[rl];
+    $('frontFace').className='face front '+info.cls;
+    $('frontFace').innerHTML=`<div class="icon">${info.icon}</div><div class="role">${info.ko}</div><div class="desc">${info.desc}</div>`;
+    $('flip').classList.remove('flipped');
+    $('readyBtn').style.display='none'; $('readyHint').style.display='none';
+    showPlayerPane('p-role');
+    loadBuffer(rl==='yokai'?'yokai':'traveler'); loadSubs(); // 미리 받아두기 (리드타임을 다운로드가 못 갉아먹게)
+  }
+  function flipCard(){ if(flipped)return; flipped=true; $('flip').classList.add('flipped'); $('readyBtn').style.display='flex'; }
+  function playerReady(){
+    ensureCtx(); // 사용자 제스처 안에서 오디오 잠금 해제 (iOS 필수)
+    loadBuffer(myRole==='yokai'?'yokai':'traveler'); loadSubs();
+    pub(tHostbox(),{type:'ready', id:myId});
+    $('readyBtn').textContent='준비 완료 — 진행자를 기다리는 중'; $('readyBtn').disabled=true;
+    $('readyHint').style.display='block';
+  }
+  function resetToLobby(){
+    stopAudio(); myRole=null; paused=false; lastPlayStart=0; lastResumeAt=0;
+    const b=$('readyBtn'); if(b){ b.textContent='이어폰 착용 완료 · 준비됨'; b.disabled=false; b.style.display='none'; }
+    const h=$('readyHint'); if(h) h.style.display='none';
+    if(role!=='host') showPlayerPane('p-lobby');
+  }
+
+  /* ====== 수동 지연 보정 ====== */
+  function bumpCal(d){
+    calMs = Math.max(-500, Math.min(500, calMs + d));
+    try{ localStorage.setItem('bitalgil_cal', String(calMs)); }catch(e){}
+    const e=$('calVal'); if(e) e.textContent = (calMs>0?'+':'')+calMs+'ms';
+    updateSyncInfo();
+  }
+
+  /* ====== 공통 유틸 ====== */
+  function esc(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+  function log(t){
+    const el=$('hostLog'); if(!el) return;
+    const d=new Date(), p=n=>String(n).padStart(2,'0');
+    el.innerHTML = `<div>[${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}] ${t}</div>` + el.innerHTML;
+  }
+  function toast(id, text, warn){
+    if(id){
+      const el=$(id); if(!el) return;
+      el.innerHTML = `<div style="margin-top:12px;padding:10px 14px;border-radius:12px;font-size:13px;line-height:1.5;border:1px solid ${warn?'rgba(224,87,60,.5)':'var(--line)'};background:var(--glass);color:${warn?'#e8b0a4':'var(--paper)'}">${text}</div>`;
+      clearTimeout(el._t); el._t=setTimeout(()=>{ el.innerHTML=''; }, 7000);
+      return;
+    }
+    let t=$('__toast');
+    if(!t){ t=document.createElement('div'); t.id='__toast';
+      t.style.cssText='position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:var(--glass);border:1px solid var(--line);color:var(--paper);padding:10px 16px;border-radius:12px;font-size:12px;z-index:99;max-width:86vw;text-align:center;backdrop-filter:blur(8px)';
+      document.body.appendChild(t); }
+    t.textContent=text; t.style.display='block';
+    clearTimeout(t._t); t._t=setTimeout(()=>{ t.style.display='none'; }, 5000);
+  }
+  // 화면 꺼짐 방지 — 화면이 꺼지면 브라우저가 오디오/타이머를 멈출 수 있음
+  let wakeLock=null;
+  async function keepAwake(){
+    try{
+      if(!('wakeLock' in navigator)) return;
+      wakeLock = await navigator.wakeLock.request('screen');
+      document.addEventListener('visibilitychange', async ()=>{
+        if(document.visibilityState==='visible'){ try{ wakeLock = await navigator.wakeLock.request('screen'); }catch(e){} }
+      });
+    }catch(e){}
+  }
+
+  // 초기화: 저장된 보정값 표시
+  const _cv=$('calVal'); if(_cv) _cv.textContent=(calMs>0?'+':'')+calMs+'ms';
+
+  return { go, startHost, showJoin, joinRoom, bumpYokai, toggleSelf, assignRoles,
+           hostPlay, hostPauseToggle, hostStop, hostBeep, hostNextRound,
+           flipCard, playerReady, bumpCal };
+})();
+
+// 코드 입력 자동 대문자
+document.addEventListener('input', e=>{ if(e.target.id==='joinCode') e.target.value=e.target.value.toUpperCase(); });
+// QR 또는 ?room= 로 들어온 경우 바로 참가 화면
+(function(){ const r=new URLSearchParams(location.search).get('room'); if(r){ App.showJoin(); } })();
+/* build: subtitles + bgm */
+</script>
+</body>
+</html>
